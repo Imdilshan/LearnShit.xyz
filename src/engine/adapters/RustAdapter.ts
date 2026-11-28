@@ -5,7 +5,10 @@ import type {
   ValidationResult,
 } from '../TraceTypes';
 import { transpileRustToJs } from '../transpilers/RustTranspiler';
-import { parseDriverArgs, effectiveStdin } from '../ModeDetector';
+import {
+  effectiveStdin,
+  prepareFunctionArgs,
+} from '../ModeDetector';
 import { parseOrPartial } from '../partialLang';
 
 export class RustAdapter implements LanguageAdapter {
@@ -59,9 +62,22 @@ export class RustAdapter implements LanguageAdapter {
     const userLineCount = request.code.split('\n').length;
 
     if (mode === 'function') {
-      const args = parseDriverArgs(request.input);
+      const { args, validationError } = prepareFunctionArgs(request.code, request.input, 'rust');
+      if (validationError) {
+        return {
+          steps: [],
+          language: 'rust',
+          mode,
+          truncated: false,
+          totalSteps: 0,
+          stdout: '',
+          stderr: validationError,
+          error: validationError,
+        };
+      }
+      const argsRepr = args.map((a) => JSON.stringify(a)).join(', ');
       const fnName = transpiled.entryPoint || 'solution';
-      runnableJs += `\n\n// ── AlgoLens generated driver\ntry {\n  const __ret = ${fnName}(${args.join(', ')});\n  if (__ret !== undefined) console.log('Return value:', JSON.stringify(__ret));\n} catch(e) { console.error(e); }`;
+      runnableJs += `\n\n// ── AlgoLens generated driver\ntry {\n  const __ret = ${fnName}(${argsRepr});\n  if (__ret !== undefined) console.log('Return value:', JSON.stringify(__ret));\n} catch(e) { console.error(e); }`;
     } else {
       if (/function\s+main\s*\(/.test(runnableJs)) {
         runnableJs += '\n\n// ── AlgoLens generated driver\ntry { main(); } catch(e) { console.error(e); }';

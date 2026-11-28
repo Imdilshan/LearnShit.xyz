@@ -418,6 +418,204 @@ export function isStringHint(hint: string): boolean {
   );
 }
 
+/**
+ * Returns true if a parameter declaration or name expects an array / vector / list collection.
+ */
+export function isCollectionParam(hint?: string): boolean {
+  if (!hint) return false;
+  const lower = hint.trim().toLowerCase();
+  if (/\b(?:listnode|treenode|head|root)\b/.test(lower)) return false;
+  if (
+    /\b(?:vector|vec|arraylist|list|deque|array|slice)\b/.test(lower) ||
+    /\[\s*\]/.test(lower)
+  ) {
+    return true;
+  }
+  const cleanName = extractCleanParamName(hint).toLowerCase();
+  return [
+    'nums',
+    'arr',
+    'vals',
+    'values',
+    'items',
+    'elements',
+    'grid',
+    'matrix',
+    'triangle',
+    'heights',
+    'prices',
+    'coins',
+    'stones',
+    'intervals',
+    'candidates',
+    'letters',
+    'words',
+    'chars',
+    'ratings',
+    'temperatures',
+  ].includes(cleanName);
+}
+
+export function is2DCollectionParam(hint?: string): boolean {
+  if (!hint) return false;
+  const lower = hint.trim().toLowerCase();
+  if (
+    /\b(?:vector\s*<\s*vector|vec\s*<\s*vec|list\s*\[\s*list|arraylist\s*<\s*(?:array)?list)\b/.test(lower) ||
+    /\[\s*\]\s*\[\s*\]/.test(lower)
+  ) {
+    return true;
+  }
+  const cleanName = extractCleanParamName(hint).toLowerCase();
+  return ['grid', 'matrix', 'triangle', 'board', 'intervals', 'edges', 'points'].includes(cleanName);
+}
+
+function extractCleanParamName(rawParam: string): string {
+  const noDefault = rawParam.split('=')[0].trim();
+  // Colon-style type hints: Python (`nums: list[int]`), Rust (`mut nums: Vec<i32>`), TS (`nums: number[]`)
+  if (noDefault.includes(':')) {
+    return noDefault.split(':')[0].replace(/^mut\s+/, '').trim();
+  }
+  // Go / C++ / Java style: trailing identifier (`vector<int>& nums`, `int[] arr`, `const int n`)
+  // vs Go (`nums []int`): if second token starts with `[` or `*` or type keyword
+  const goMatch = noDefault.match(/^([a-zA-Z_$]\w*)\s+(?:\[|\*|(?:int|int64|int32|float64|string|bool|byte|rune)\b)/);
+  if (goMatch) return goMatch[1];
+  const trailing = noDefault.match(/([a-zA-Z_$]\w*)\s*$/);
+  return trailing ? trailing[1] : noDefault;
+}
+
+export interface CallableSignature {
+  fnName: string;
+  rawParams: string[];
+  cleanParamNames: string[];
+}
+
+export function extractCallableSignature(
+  code: string,
+  language: SupportedLanguage = 'javascript',
+): CallableSignature {
+  const cleanCode = stripCommentsPreservingLines(code || '');
+  let fnName = 'function';
+  let rawParams: string[] = [];
+
+  if (language === 'python') {
+    const solutionMatch = cleanCode.match(/class\s+(Solution[a-zA-Z0-9_]*)(?:\([^)]*\))?\s*:/);
+    if (solutionMatch) {
+      const classIdx = cleanCode.indexOf(solutionMatch[0]);
+      const afterClass = cleanCode.slice(classIdx);
+      const methodMatches = Array.from(
+        afterClass.matchAll(/def\s+([a-zA-Z0-9_]+)\s*\(\s*self\s*(?:,\s*([\s\S]*?))?\)\s*(?:->[^:]+)?\s*:/g),
+      );
+      if (methodMatches.length > 0) {
+        let chosen = methodMatches[0];
+        const knownProblem = methodMatches.find((m) =>
+          /^(?:twoSum|reverseList|isValid|inorderTraversal|preorderTraversal|postorderTraversal|numIslands|maxSubArray|climbStairs|mergeTwoLists|lengthOfLongestSubstring|isPalindrome|coinChange|invertTree|hasCycle|search|binarySearch|addBinary|nextPermutation|next_permutation)$/i.test(m[1]),
+        );
+        if (knownProblem) chosen = knownProblem;
+        fnName = chosen[1];
+        rawParams = splitTopLevelParams(chosen[2] || '');
+      }
+    }
+    if (!rawParams.length) {
+      const fnMatches = Array.from(cleanCode.matchAll(/^\s*def\s+([a-zA-Z0-9_]+)\s*\(([\s\S]*?)\)\s*(?:->[^:]+)?\s*:/gm));
+      for (const fm of fnMatches) {
+        if (!fm[1].startsWith('__')) {
+          fnName = fm[1];
+          rawParams = splitTopLevelParams(fm[2] || '');
+          break;
+        }
+      }
+    }
+  } else if (language === 'go') {
+    const fnRegex = /\bfunc\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = fnRegex.exec(cleanCode)) !== null) {
+      if (m[1] !== 'main') {
+        fnName = m[1];
+        rawParams = splitTopLevelParams(m[2] || '');
+        break;
+      }
+    }
+  } else if (language === 'rust') {
+    const fnRegex = /(?:pub\s+)?\bfn\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = fnRegex.exec(cleanCode)) !== null) {
+      if (m[1] !== 'main') {
+        fnName = m[1];
+        rawParams = splitTopLevelParams(m[2] || '');
+        break;
+      }
+    }
+  } else if (language === 'cpp' || language === 'java') {
+    const typedFnRegex =
+      /(?:(?:public|private|protected|static|final|inline|virtual|constexpr)\s+)*(?:void|bool|boolean|char|int|long(?:\s+long)?|double|float|size_t|string|String|auto|ListNode\*?|TreeNode\*?|(?:std::)?(?:vector|unordered_map|map|unordered_set|set|pair|list|deque|stack|queue|List|ArrayList|Map|HashMap|Set)\s*<(?:[^<>]|<[^>]*>)+>[*&]*|(?:int|long|double|boolean|String|char)(?:\s*\[\])+)(?:\s+|(?<=[*>]))([a-zA-Z_$]\w*)\s*\(([^)]*)\)\s*(?:const\s*)?\{/g;
+    let m: RegExpExecArray | null;
+    while ((m = typedFnRegex.exec(cleanCode)) !== null) {
+      const name = m[1];
+      if (name && name !== 'main' && name !== 'Solution') {
+        fnName = name;
+        rawParams = splitTopLevelParams(m[2] || '');
+        break;
+      }
+    }
+  }
+
+  if (!rawParams.length && language !== 'python') {
+    const fnRegex =
+      /(?:(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$]\w*)\s*\(([^)]*)\)|(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$]\w*)?\s*\(([^)]*)\)|(?:\(([^)]*)\)|([A-Za-z_$]\w*))\s*=>))/g;
+    let m: RegExpExecArray | null;
+    while ((m = fnRegex.exec(cleanCode)) !== null) {
+      const name = m[1] || m[3] || '';
+      const paramsStr = m[2] || m[4] || m[5] || m[6] || '';
+      if (name && name !== 'main' && name !== 'ListNode' && name !== 'TreeNode') {
+        fnName = name;
+        rawParams = splitTopLevelParams(paramsStr);
+        break;
+      }
+    }
+    if (!rawParams.length) {
+      const classMatch = cleanCode.match(/class\s+([A-Za-z_$]\w*)\s*\{([\s\S]*)\}/);
+      if (classMatch) {
+        const mm = /(?:async\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(([^)]*)\)\s*\{/g;
+        let methodMatch: RegExpExecArray | null;
+        while ((methodMatch = mm.exec(classMatch[2])) !== null) {
+          if (methodMatch[1] !== 'constructor' && !['if', 'for', 'while', 'switch'].includes(methodMatch[1])) {
+            fnName = methodMatch[1];
+            rawParams = splitTopLevelParams(methodMatch[2] || '');
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    fnName,
+    rawParams,
+    cleanParamNames: rawParams.map(extractCleanParamName),
+  };
+}
+
+function normalizeSingleParamArgs(
+  parsed: unknown,
+  paramHints?: string[],
+  allowCycleTuple = true,
+): unknown[] {
+  if (!Array.isArray(parsed)) return [parsed];
+  if (allowCycleTuple && parsed.length === 2 && Array.isArray(parsed[0]) && typeof parsed[1] === 'number') {
+    return parsed;
+  }
+  if (parsed.length === 1) {
+    if (is2DCollectionParam(paramHints?.[0]) && (!Array.isArray(parsed[0]) || !Array.isArray(parsed[0][0]))) {
+      return [parsed];
+    }
+    if (isCollectionParam(paramHints?.[0]) && !Array.isArray(parsed[0])) {
+      return [parsed];
+    }
+    return parsed;
+  }
+  return [parsed];
+}
+
 export function parseDriverArgs(
   input: string,
   paramCount: number = 0,
@@ -500,18 +698,7 @@ export function parseDriverArgs(
     const parsed = JSON.parse(trimmed);
 
     if (paramCount === 1) {
-      if (Array.isArray(parsed)) {
-        // LeetCode linked list cycle format: [[3, 2, 0, -4], 1]
-        if (parsed.length === 2 && Array.isArray(parsed[0]) && typeof parsed[1] === 'number') {
-          return parsed;
-        }
-        if (parsed.length === 1) {
-          return parsed;
-        }
-        // Top-level array whose length does not match paramCount 1 (e.g. [1, -2, 3]) -> treat as first argument
-        return [parsed];
-      }
-      return [parsed];
+      return normalizeSingleParamArgs(parsed, paramHints, true);
     }
 
     if (paramCount > 1) {
@@ -545,11 +732,7 @@ export function parseDriverArgs(
       const parsed = fn();
       if (parsed !== undefined) {
         if (paramCount === 1) {
-          if (Array.isArray(parsed)) {
-            if (parsed.length === 1) return parsed;
-            return [parsed];
-          }
-          return [parsed];
+          return normalizeSingleParamArgs(parsed, paramHints, false);
         }
         if (paramCount > 1 && Array.isArray(parsed)) {
           if (parsed.length === paramCount) return parsed;
@@ -571,16 +754,7 @@ export function parseDriverArgs(
     const wrappedJson = `[${cleaned}]`;
     const parsed = JSON.parse(wrappedJson);
     if (paramCount === 1) {
-      if (Array.isArray(parsed)) {
-        if (parsed.length === 2 && Array.isArray(parsed[0]) && typeof parsed[1] === 'number') {
-          return parsed;
-        }
-        if (parsed.length === 1) {
-          return parsed;
-        }
-        return [parsed];
-      }
-      return [parsed];
+      return normalizeSingleParamArgs(parsed, paramHints, true);
     }
     if (paramCount > 1 && Array.isArray(parsed)) {
       if (parsed.length === paramCount) return parsed;
@@ -644,68 +818,10 @@ export function getParsedArgumentsInfo(
     };
   }
 
-  const cleanCode = stripCommentsPreservingLines(code || '');
-  let fnName = 'function';
-  let paramNames: string[] = [];
-
-  if (language === 'python') {
-    const solutionMatch = cleanCode.match(/class\s+(Solution[a-zA-Z0-9_]*)(?:\([^)]*\))?\s*:/);
-    if (solutionMatch) {
-      const classIdx = cleanCode.indexOf(solutionMatch[0]);
-      const afterClass = cleanCode.slice(classIdx);
-      const methodMatches = Array.from(
-        afterClass.matchAll(/def\s+([a-zA-Z0-9_]+)\s*\(\s*self\s*(?:,\s*([\s\S]*?))?\)\s*(?:->[^:]+)?\s*:/g),
-      );
-      if (methodMatches.length > 0) {
-        let chosen = methodMatches[0];
-        const knownProblem = methodMatches.find((m) =>
-          /^(?:twoSum|reverseList|isValid|inorderTraversal|preorderTraversal|postorderTraversal|numIslands|maxSubArray|climbStairs|mergeTwoLists|lengthOfLongestSubstring|isPalindrome|coinChange|invertTree|hasCycle|search|binarySearch|addBinary)$/i.test(m[1]),
-        );
-        if (knownProblem) chosen = knownProblem;
-        fnName = chosen[1];
-        paramNames = splitTopLevelParams(chosen[2] || '');
-      }
-    }
-    if (!paramNames.length) {
-      const fnMatches = Array.from(cleanCode.matchAll(/^\s*def\s+([a-zA-Z0-9_]+)\s*\(([\s\S]*?)\)\s*(?:->[^:]+)?\s*:/gm));
-      for (const fm of fnMatches) {
-        if (!fm[1].startsWith('__')) {
-          fnName = fm[1];
-          paramNames = splitTopLevelParams(fm[2] || '');
-          break;
-        }
-      }
-    }
-  } else {
-    const fnRegex =
-      /(?:(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$]\w*)\s*\(([^)]*)\)|(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$]\w*)?\s*\(([^)]*)\)|(?:\(([^)]*)\)|([A-Za-z_$]\w*))\s*=>))/g;
-    let m: RegExpExecArray | null;
-    while ((m = fnRegex.exec(cleanCode)) !== null) {
-      const name = m[1] || m[3] || '';
-      const rawParams = m[2] || m[4] || m[5] || m[6] || '';
-      if (name && name !== 'main' && name !== 'ListNode' && name !== 'TreeNode') {
-        fnName = name;
-        paramNames = splitTopLevelParams(rawParams);
-        break;
-      }
-    }
-    if (!paramNames.length) {
-      const classMatch = cleanCode.match(/class\s+([A-Za-z_$]\w*)\s*\{([\s\S]*)\}/);
-      if (classMatch) {
-        const mm = /(?:async\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(([^)]*)\)\s*\{/g;
-        let methodMatch: RegExpExecArray | null;
-        while ((methodMatch = mm.exec(classMatch[2])) !== null) {
-          if (methodMatch[1] !== 'constructor') {
-            fnName = methodMatch[1];
-            paramNames = splitTopLevelParams(methodMatch[2] || '');
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  const cleanParamNames = paramNames.map((p) => p.split(':')[0].split('=')[0].trim());
+  const sig = extractCallableSignature(code, language);
+  const fnName = sig.fnName;
+  const paramNames = sig.rawParams;
+  const cleanParamNames = sig.cleanParamNames;
   const effectiveInput = input && input.trim() ? input : (inferDefaultInput(code) ?? '');
   const rawArgs = parseDriverArgs(effectiveInput, paramNames.length, paramNames);
 
@@ -714,6 +830,13 @@ export function getParsedArgumentsInfo(
   if (paramNames.length > 0 && (rawArgs.length < minRequired || rawArgs.length > paramNames.length)) {
     const countLabel = `${paramNames.length} argument${paramNames.length !== 1 ? 's' : ''}`;
     mismatchError = `${fnName} expects ${countLabel} (${cleanParamNames.join(', ')}) but got ${rawArgs.length}`;
+  } else if (paramNames.length > 0) {
+    for (let i = 0; i < paramNames.length; i++) {
+      if (isCollectionParam(paramNames[i]) && rawArgs[i] !== undefined && !Array.isArray(rawArgs[i])) {
+        mismatchError = `${cleanParamNames[i]} expects an array/vector (e.g. [1, 2, 3]), got ${typeof rawArgs[i]}`;
+        break;
+      }
+    }
   }
 
   const args: ParsedArgDisplay[] = rawArgs.map((arg, idx) => {
@@ -776,47 +899,114 @@ export function inferDefaultInput(code: string): string | null {
   if (/\b(?:bubbleSort|bubble_sort|insertionSort|insertion_sort|selectionSort|selection_sort)\b/i.test(code)) return '[[64, 34, 25, 12, 22, 11, 90]]';
   if (/\b(?:binarySearch|binary_search|search)\b/i.test(code)) return '[[ -1, 0, 3, 5, 9, 12 ], 9]';
   if (/\b(?:insert|insertion|insert_at|insertAt|arrayInsertion|array_insertion)\b/i.test(code)) return '[[10, 20, 30, 40, 50], 2, 25]';
+  if (/\b(?:nextPermutation|next_permutation)\b/.test(code)) return '[[1, 2, 3]]';
+  if (/\b(?:minimumTotal|minimum_total)\b/.test(code)) return '[[[2],[3,4],[6,5,7],[4,1,8,3]]]';
+  if (/\b(?:minFallingPathSum|min_falling_path_sum)\b/.test(code)) return '[[[2, 1, 3], [6, 5, 4], [7, 8, 9]]]';
   if (/\b(?:int|void)\s+main\s*\(/.test(code) || /\bcin\s*>>/.test(code)) return '[1, 5, 2, 3, 4]';
 
   const methodMatch =
     code.match(/def\s+\w+\s*\(\s*(?:self\s*,\s*)?([^)]*)\)|function\s+\w+\s*\(([^)]*)\)/) ||
-    code.match(/(?:(?:static|inline|virtual)\s+)*(?:void|int|long(?:\s+long)?|double|float|bool|char|string|auto|vector\s*<[^>]+>|ListNode\*?|TreeNode\*?)(?:\s+|(?<=[*>]))[a-zA-Z_]\w*\s*\(([^)]*)\)/);
+    code.match(/(?:(?:public|private|protected|static|inline|virtual|constexpr)\s+)*(?:void|int|long(?:\s+long)?|double|float|bool|boolean|char|string|String|auto|(?:std::)?(?:vector|List|Map|Set)\s*<(?:[^<>]|<[^>]*>)+>[*&]*|ListNode\*?|TreeNode\*?|(?:int|long|double|boolean|String|char)\[\])(?:\s+|(?<=[*>]))[a-zA-Z_]\w*\s*\(([^)]*)\)/);
 
   if (methodMatch) {
-    const raw = methodMatch[1] || methodMatch[2] || '';
-    const params = splitTopLevelParams(raw).map((p) => {
-      const clean = p.split(':')[0].trim();
-      const m = clean.match(/([a-zA-Z_]\w*)\s*$/);
-      return m ? m[1] : clean;
-    });
+    const raw = methodMatch[1] || methodMatch[2] || methodMatch[3] || '';
+    const params = splitTopLevelParams(raw).map((p) => extractCleanParamName(p));
+    const rawParts = splitTopLevelParams(raw);
     if (params.length === 1) {
       const p = params[0].toLowerCase();
-      if (p.includes('arr') || p.includes('num') || p.includes('list')) return '[[64, 34, 25, 12, 22, 11, 90]]';
+      if (is2DCollectionParam(rawParts[0])) return '[[[2], [3, 4], [6, 5, 7]]]';
+      if (isCollectionParam(rawParts[0]) || p.includes('arr') || p.includes('num') || p.includes('list')) return '[[64, 34, 25, 12, 22, 11, 90]]';
       if (p.includes('head')) return '[[1, 2, 3, 4, 5]]';
       if (p.includes('root') || p.includes('tree')) return '[[4, 2, 7, 1, 3, 6, 9]]';
-      if (p.includes('s') || p.includes('str')) return '["racecar"]';
+      if (p === 's' || p.includes('str')) return '["racecar"]';
       if (p.includes('n')) return '[10]';
     } else if (params.length === 2) {
       const p1 = params[0].toLowerCase();
       const p2 = params[1].toLowerCase();
-      if ((p1.includes('num') || p1.includes('arr') || p1.includes('list')) && (p2.includes('target') || p2.includes('k') || p2.includes('val') || p2.includes('elem') || p2.includes('item') || p2.includes('x'))) {
+      if ((isCollectionParam(rawParts[0]) || p1.includes('num') || p1.includes('arr') || p1.includes('list')) && (p2.includes('target') || p2.includes('k') || p2.includes('val') || p2.includes('elem') || p2.includes('item') || p2.includes('x'))) {
         return '[[2, 7, 11, 15], 9]';
       }
       if (p1.includes('head') && p2.includes('pos')) {
         return '[[3, 2, 0, -4], 1]';
       }
-      if (p1.includes('arr') || p1.includes('num') || p1.includes('list')) {
+      if (isCollectionParam(rawParts[0]) || p1.includes('arr') || p1.includes('num') || p1.includes('list')) {
         return '[[10, 20, 30, 40, 50], 25]';
       }
     } else if (params.length === 3) {
       const p1 = params[0].toLowerCase();
-      if (p1.includes('arr') || p1.includes('num') || p1.includes('list')) {
+      if (isCollectionParam(rawParts[0]) || p1.includes('arr') || p1.includes('num') || p1.includes('list')) {
         return '[[10, 20, 30, 40, 50], 2, 25]';
       }
     }
   }
 
   return null;
+}
+
+/**
+ * Checks whether an existing input string is structurally incompatible with the
+ * signature of newly pasted code (e.g., wrong arg count or scalar passed where an array is expected).
+ */
+export function isInputIncompatibleWithCode(
+  code: string,
+  input: string,
+  language: SupportedLanguage = 'javascript',
+): boolean {
+  if (!code || !code.trim() || !input || !input.trim()) return true;
+  const sig = extractCallableSignature(code, language);
+  if (sig.rawParams.length === 0) return false;
+  const parsed = getParsedArgumentsInfo(code, input, language);
+  if (parsed.mismatchError) return true;
+  for (let i = 0; i < sig.rawParams.length; i++) {
+    const rawParam = sig.rawParams[i].toLowerCase();
+    const arg = parsed.args[i]?.value;
+    if (is2DCollectionParam(rawParam) && (!Array.isArray(arg) || !arg.some((el) => Array.isArray(el)))) {
+      return true;
+    }
+    if (isCollectionParam(rawParam) && !Array.isArray(arg)) {
+      return true;
+    }
+    if (!isCollectionParam(rawParam) && /\b(?:int|long|double|float|bool|boolean)\b/.test(rawParam) && Array.isArray(arg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates parsed arguments against expected parameter hints before running transpiled code.
+ * Prevents confusing runtime TypeErrors (like `nums.reverse is not a function`) when a scalar is passed to an array parameter.
+ */
+export function validateCollectionArgs(
+  sig: CallableSignature,
+  args: unknown[],
+): string | null {
+  for (let i = 0; i < sig.rawParams.length; i++) {
+    const raw = sig.rawParams[i];
+    if (isCollectionParam(raw) && i < args.length && !Array.isArray(args[i])) {
+      const name = sig.cleanParamNames[i] || `arg${i + 1}`;
+      return `Argument "${name}" expects an array/vector (e.g. [1, 2, 3]), but received ${typeof args[i]} (${JSON.stringify(args[i])}). Update INPUT ARGUMENTS and re-run.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves, parses, and validates function arguments consistently across language adapters.
+ */
+export function prepareFunctionArgs(
+  code: string,
+  input: string,
+  language: SupportedLanguage,
+): { sig: CallableSignature; args: unknown[]; validationError: string | null } {
+  const effectiveInput = input && input.trim() ? input : (inferDefaultInput(code) ?? '');
+  const sig = extractCallableSignature(code, language);
+  const args = parseDriverArgs(effectiveInput, sig.rawParams.length, sig.rawParams);
+  return {
+    sig,
+    args,
+    validationError: validateCollectionArgs(sig, args),
+  };
 }
 
 // ─── Python driver ────────────────────────────────────────────────────────────

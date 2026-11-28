@@ -196,6 +196,66 @@ const LEETCODE_PROBLEMS: Record<string, ProblemSpec> = {
     input: '[[3, 9, 20, null, null, 15, 7]]',
     desc: 'root = [3, 9, 20, null, null, 15, 7]',
   },
+  nextPermutation: {
+    name: 'Next Permutation',
+    pattern: 'In-Place Array / Two Pointers',
+    input: '[[1, 2, 3]]',
+    desc: 'nums = [1, 2, 3]',
+  },
+  next_permutation: {
+    name: 'Next Permutation',
+    pattern: 'In-Place Array / Two Pointers',
+    input: '[[1, 2, 3]]',
+    desc: 'nums = [1, 2, 3]',
+  },
+  canAliceWin: {
+    name: 'Find if Digit Game Can Be Won',
+    pattern: 'Math / Simulation',
+    input: '[34]',
+    desc: 'n = 34',
+  },
+  sortColors: {
+    name: 'Sort Colors',
+    pattern: 'Dutch National Flag (3 Pointers)',
+    input: '[[2, 0, 2, 1, 1, 0]]',
+    desc: 'nums = [2, 0, 2, 1, 1, 0]',
+  },
+  moveZeroes: {
+    name: 'Move Zeroes',
+    pattern: 'Two Pointers In-Place',
+    input: '[[0, 1, 0, 3, 12]]',
+    desc: 'nums = [0, 1, 0, 3, 12]',
+  },
+  rotate: {
+    name: 'Rotate Array',
+    pattern: 'Three-Reversal In-Place Array',
+    input: '[[1, 2, 3, 4, 5, 6, 7], 3]',
+    desc: 'nums = [1..7], k = 3',
+  },
+  minimumTotal: {
+    name: 'Triangle Minimum Path Sum',
+    pattern: 'Bottom-Up / 1D Space Dynamic Programming',
+    input: '[[[2],[3,4],[6,5,7],[4,1,8,3]]]',
+    desc: 'triangle = [[2],[3,4],[6,5,7],[4,1,8,3]]',
+  },
+  minimum_total: {
+    name: 'Triangle Minimum Path Sum',
+    pattern: 'Bottom-Up / 1D Space Dynamic Programming',
+    input: '[[[2],[3,4],[6,5,7],[4,1,8,3]]]',
+    desc: 'triangle = [[2],[3,4],[6,5,7],[4,1,8,3]]',
+  },
+  minFallingPathSum: {
+    name: 'Minimum Falling Path Sum',
+    pattern: '2D Grid In-Place Dynamic Programming',
+    input: '[[[2, 1, 3], [6, 5, 4], [7, 8, 9]]]',
+    desc: 'matrix = [[2,1,3],[6,5,4],[7,8,9]]',
+  },
+  min_falling_path_sum: {
+    name: 'Minimum Falling Path Sum',
+    pattern: '2D Grid In-Place Dynamic Programming',
+    input: '[[[2, 1, 3], [6, 5, 4], [7, 8, 9]]]',
+    desc: 'matrix = [[2,1,3],[6,5,4],[7,8,9]]',
+  },
 };
 
 /**
@@ -216,8 +276,6 @@ export function identifyPlatform(
       explanation: 'No code entered yet',
     };
   }
-
-  const trimmed = code.trim();
 
   // ── 1. HackerRank Detection (check first before generic class Solution) ────
   const hasHackerRank =
@@ -249,7 +307,7 @@ export function identifyPlatform(
   let detectedMethod: string | undefined;
   const methodMatch =
     code.match(/def\s+([a-zA-Z_]\w*)\s*\(\s*(?:self\s*,?)?/) ||
-    code.match(/(?:public\s+|static\s+|inline\s+|virtual\s+)*(?:void|int|long(?:\s+long)?|double|float|bool|char|string|auto|vector\s*<[^>]+>|ListNode\*?|TreeNode\*?|int\[\]|String\[\]|boolean\[\])(?:\s+|(?<=[*>]))([a-zA-Z_]\w*)\s*\(/) ||
+    code.match(/(?:public\s+|private\s+|protected\s+|static\s+|inline\s+|virtual\s+)*(?:void|int|long(?:\s+long)?|double|float|bool|boolean|char|string|String|auto|(?:vector|List|Map|Set)\s*<(?:[^<>]|<[^>]*>)+>[*&]*|ListNode\*?|TreeNode\*?|(?:int|long|double|boolean|String|char)\[\])(?:\s+|(?<=[*>]))([a-zA-Z_]\w*)\s*\(/) ||
     code.match(/function\s+([a-zA-Z_]\w*)\s*\(/) ||
     code.match(/var\s+([a-zA-Z_]\w*)\s*=\s*function\b/);
 

@@ -3,7 +3,7 @@ import { persist } from 'zustand/middleware';
 import type { SupportedLanguage } from '../engine/TraceTypes';
 import { getSharePayloadFromUrl } from '../utils/shareLink';
 import { detectLanguage } from '../engine/LanguageDetector';
-import { inferDefaultInput } from '../engine/ModeDetector';
+import { inferDefaultInput, isInputIncompatibleWithCode } from '../engine/ModeDetector';
 
 const sharedPayload = typeof window !== 'undefined' ? getSharePayloadFromUrl() : null;
 
@@ -165,11 +165,14 @@ export const useEditorStore = create<EditorStore>()(
               updates.autoDetectedLang = detected.language;
             }
 
+            const effectiveLang = updates.language ?? state.language;
             const inferred = platformInfo.defaultInput ?? inferDefaultInput(code);
             const isNewProblem = Boolean(
-              platformInfo.problemName && platformInfo.problemName !== state.detectedPlatform?.problemName,
+              (platformInfo.problemName && platformInfo.problemName !== state.detectedPlatform?.problemName) ||
+              (platformInfo.methodName && platformInfo.methodName !== state.detectedPlatform?.methodName),
             );
-            if (inferred && (!state.input.trim() || Object.values(DEFAULT_INPUTS).includes(state.input) || isNewProblem)) {
+            const isIncompatible = isInputIncompatibleWithCode(code, state.input, effectiveLang);
+            if (inferred && (!state.input.trim() || Object.values(DEFAULT_INPUTS).includes(state.input) || isNewProblem || isIncompatible)) {
               updates.input = inferred;
             }
           }

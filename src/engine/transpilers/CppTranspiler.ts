@@ -105,9 +105,304 @@ function splitCoutTokens(raw: string): string[] {
   return parts;
 }
 
+function findMatchingDelim(str: string, openIdx: number, openCh = '(', closeCh = ')'): number {
+  let depth = 0;
+  let inString: string | null = null;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (inString) {
+      if (ch === inString && str[i - 1] !== '\\') inString = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = ch;
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelArgs(raw: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let depth = 0;
+  let inString: string | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      current += ch;
+      if (ch === inString && raw[i - 1] !== '\\') inString = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      parts.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim() || parts.length > 0) parts.push(current.trim());
+  return parts;
+}
+
+interface ParsedStlIterator {
+  container: string;
+  kind: 'begin' | 'rbegin' | 'end' | 'rend';
+  offset: string | null;
+  negOffset: string | null;
+}
+
+function parseStlIterator(rawExpr: string): ParsedStlIterator | null {
+  const s = rawExpr.trim();
+  // Free-function form: begin(container) [+ offset] or end(container) [- offset]
+  const freeMatch = s.match(/^(r?begin|r?end)\s*\(/);
+  if (freeMatch) {
+    const kind = freeMatch[1] as ParsedStlIterator['kind'];
+    const openIdx = s.indexOf('(');
+    const closeIdx = findMatchingDelim(s, openIdx);
+    if (closeIdx !== -1) {
+      const container = s.slice(openIdx + 1, closeIdx).trim();
+      const rest = s.slice(closeIdx + 1).trim();
+      if (!rest) return { container, kind, offset: null, negOffset: null };
+      if (rest.startsWith('+')) return { container, kind, offset: rest.slice(1).trim(), negOffset: null };
+      if (rest.startsWith('-') && !rest.startsWith('--')) {
+        return { container, kind, offset: null, negOffset: rest.slice(1).trim() };
+      }
+    }
+  }
+
+  // Method form: container.begin() [+ offset] or container.end() [- offset]
+  const methodRegex = /\.(r?begin|r?end)\s*\(\s*\)/g;
+  let lastMatch: RegExpExecArray | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = methodRegex.exec(s)) !== null) {
+    lastMatch = m;
+  }
+  if (lastMatch && lastMatch.index > 0) {
+    const container = s.slice(0, lastMatch.index).trim();
+    const kind = lastMatch[1] as ParsedStlIterator['kind'];
+    const rest = s.slice(lastMatch.index + lastMatch[0].length).trim();
+    if (!rest) return { container, kind, offset: null, negOffset: null };
+    if (rest.startsWith('+')) return { container, kind, offset: rest.slice(1).trim(), negOffset: null };
+    if (rest.startsWith('-') && !rest.startsWith('--')) {
+      return { container, kind, offset: null, negOffset: rest.slice(1).trim() };
+    }
+  }
+  return null;
+}
+
+function rewriteStlAlgorithmCalls(line: string): string {
+  const callRegex = /(\*?\s*\b(?:min_element|max_element)|(?<!\.)\b(?:sort|reverse|accumulate))\s*\(/g;
+  let out = '';
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = callRegex.exec(line)) !== null) {
+    const matchStart = m.index;
+    if (matchStart < cursor) continue;
+    const rawName = m[1].replace(/^\*\s*/, '').trim();
+    const openIdx = line.indexOf('(', matchStart);
+    const closeIdx = findMatchingDelim(line, openIdx);
+    if (closeIdx === -1) continue;
+
+    const args = splitTopLevelArgs(line.slice(openIdx + 1, closeIdx));
+    if (args.length < 2) continue;
+
+    const it1 = parseStlIterator(args[0]);
+    const it2 = parseStlIterator(args[1]);
+    if (!it1 || !it2 || it1.container !== it2.container) continue;
+
+    const c = it1.container;
+    const hasStart = Boolean(it1.offset);
+    const hasEndBeginOffset = Boolean(it2.kind === 'begin' && it2.offset);
+    const hasEndNegOffset = Boolean(it2.kind === 'end' && it2.negOffset);
+    const isSubrange = hasStart || hasEndBeginOffset || hasEndNegOffset;
+
+    const sliceStart = it1.offset || '0';
+    const sliceEnd = hasEndBeginOffset
+      ? it2.offset
+      : hasEndNegOffset
+        ? `${c}.length - (${it2.negOffset})`
+        : null;
+    const sliceExpr = !isSubrange
+      ? c
+      : sliceEnd
+        ? `${c}.slice(${sliceStart}, ${sliceEnd})`
+        : `${c}.slice(${sliceStart})`;
+
+    let replacement: string | null = null;
+    let consumeTrailingSemi = false;
+
+    if (rawName === 'min_element' || rawName === 'max_element') {
+      const fn = rawName === 'min_element' ? 'Math.min' : 'Math.max';
+      replacement = `${fn}(...${sliceExpr})`;
+    } else if (rawName === 'accumulate') {
+      const init = args[2] ?? '0';
+      replacement = `${sliceExpr}.reduce((__acc, __v) => __acc + __v, ${init})`;
+    } else if (rawName === 'sort') {
+      const descending =
+        it1.kind === 'rbegin' || Boolean(args[2] && /\bgreater\b/.test(args[2]));
+      const cmp = descending ? '(x, y) => y - x' : '(x, y) => x - y';
+      if (!isSubrange) {
+        replacement = `${c}.sort(${cmp})`;
+      } else {
+        const count = sliceEnd ? `(${sliceEnd}) - __ss` : `${c}.length - __ss`;
+        replacement = `{ const __ss = ${sliceStart}; ${c}.splice(__ss, ${count}, ...${c}.slice(__ss${sliceEnd ? `, ${sliceEnd}` : ''}).sort(${cmp})); }`;
+        consumeTrailingSemi = true;
+      }
+    } else if (rawName === 'reverse') {
+      if (!isSubrange) {
+        replacement = `${c}.reverse()`;
+      } else {
+        const count = sliceEnd ? `(${sliceEnd}) - __rs` : `${c}.length - __rs`;
+        replacement = `{ const __rs = ${sliceStart}; ${c}.splice(__rs, ${count}, ...${c}.slice(__rs${sliceEnd ? `, ${sliceEnd}` : ''}).reverse()); }`;
+        consumeTrailingSemi = true;
+      }
+    }
+
+    if (!replacement) continue;
+
+    let endCursor = closeIdx + 1;
+    if (consumeTrailingSemi) {
+      const after = line.slice(endCursor).match(/^\s*;/);
+      if (after) endCursor += after[0].length;
+    }
+
+    out += line.slice(cursor, matchStart) + replacement;
+    cursor = endCursor;
+    callRegex.lastIndex = cursor;
+  }
+
+  return cursor === 0 ? line : out + line.slice(cursor);
+}
+
+function findMatchingAngleClose(str: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i++) {
+    if (str[i] === '<') depth++;
+    else if (str[i] === '>') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function rewriteVectorDeclarations(
+  line: string,
+  vectors1D: Set<string>,
+  vectors2D: Set<string>,
+): string | null {
+  const prefixMatch = line.match(/^(\s*)(?:(?:const|static|constexpr)\s+)*vector\s*</);
+  if (!prefixMatch) return null;
+
+  const indent = prefixMatch[1];
+  const openAngle = line.indexOf('<');
+  const closeAngle = findMatchingAngleClose(line, openAngle);
+  if (closeAngle === -1) return null;
+
+  const innerType = line.slice(openAngle + 1, closeAngle).trim();
+  const is2D = /^vector\s*</.test(innerType);
+  let rest = line.slice(closeAngle + 1).trim();
+  // Strip optional reference/pointer on variable decl if any and trailing semicolon
+  if (rest.endsWith(';')) rest = rest.slice(0, -1).trim();
+  if (!rest) return null;
+
+  const declarators = splitTopLevelArgs(rest).filter(Boolean);
+  if (declarators.length === 0) return null;
+
+  const jsDecls: string[] = [];
+  for (const decl of declarators) {
+    // Case 1: name = { ... }
+    const braceInit = decl.match(/^([a-zA-Z_]\w*)\s*=\s*\{([\s\S]*)\}$/);
+    if (braceInit) {
+      const [, name, vals] = braceInit;
+      (is2D ? vectors2D : vectors1D).add(name);
+      jsDecls.push(`${name} = [${vals}]`);
+      continue;
+    }
+
+    // Case 2: name = expr
+    const eqInit = decl.match(/^([a-zA-Z_]\w*)\s*=\s*([\s\S]+)$/);
+    if (eqInit) {
+      const [, name, expr] = eqInit;
+      const trimmedExpr = expr.trim();
+      (is2D ? vectors2D : vectors1D).add(name);
+      if (vectors2D.has(trimmedExpr)) {
+        jsDecls.push(`${name} = ${trimmedExpr}.map((__r) => [...__r])`);
+      } else if (vectors1D.has(trimmedExpr)) {
+        jsDecls.push(`${name} = [...${trimmedExpr}]`);
+      } else {
+        jsDecls.push(`${name} = ${trimmedExpr}`);
+      }
+      continue;
+    }
+
+    // Case 3: name(args...) constructor
+    const ctorMatch = decl.match(/^([a-zA-Z_]\w*)\s*\(([\s\S]*)\)$/);
+    if (ctorMatch) {
+      const [, name, rawCtorArgs] = ctorMatch;
+      const ctorArgs = splitTopLevelArgs(rawCtorArgs);
+      (is2D ? vectors2D : vectors1D).add(name);
+      if (ctorArgs.length === 1) {
+        jsDecls.push(
+          is2D
+            ? `${name} = Array.from({length: ${ctorArgs[0]}}, () => [])`
+            : `${name} = new Array(${ctorArgs[0]}).fill(0)`,
+        );
+      } else if (ctorArgs.length >= 2) {
+        const sizeArg = ctorArgs[0];
+        const fillArg = ctorArgs[1];
+        const innerVec = fillArg.match(/^vector\s*<[^>]+>\s*\(([\s\S]*)\)$/);
+        if (is2D && innerVec) {
+          const innerArgs = splitTopLevelArgs(innerVec[1]);
+          const cols = innerArgs[0] || '0';
+          const val = innerArgs[1] ?? '0';
+          jsDecls.push(`${name} = Array.from({length: ${sizeArg}}, () => new Array(${cols}).fill(${val}))`);
+        } else if (is2D) {
+          jsDecls.push(`${name} = Array.from({length: ${sizeArg}}, () => [...(${fillArg})])`);
+        } else {
+          jsDecls.push(`${name} = new Array(${sizeArg}).fill(${fillArg})`);
+        }
+      } else {
+        jsDecls.push(`${name} = []`);
+      }
+      continue;
+    }
+
+    // Case 4: bare identifier `name`
+    const bareMatch = decl.match(/^([a-zA-Z_]\w*)$/);
+    if (bareMatch) {
+      const name = bareMatch[1];
+      (is2D ? vectors2D : vectors1D).add(name);
+      jsDecls.push(`${name} = []`);
+      continue;
+    }
+
+    // Unrecognized declarator syntax — bail out so regex fallbacks can handle
+    return null;
+  }
+
+  return `${indent}let ${jsDecls.join(', ')};`;
+}
+
 function transpileSingleStatement(
   statement: string,
   inClass: boolean,
+  vectors1D: Set<string>,
+  vectors2D: Set<string>,
 ): { js: string; isClassSolution?: boolean; inClass?: boolean; methodName?: string } {
   let line = statement;
 
@@ -139,7 +434,7 @@ function transpileSingleStatement(
 
   // Function / Method detection
   const fnMatch = line.match(
-    /^\s*(?:(?:static|inline|virtual)\s+)*(?:void|int|long(?:\s+long)?|double|float|bool|char|string|auto|vector\s*<[^>]+>|ListNode\*?|TreeNode\*?)(?:\s+|(?<=[*>]))([a-zA-Z_]\w*)\s*\(([^)]*)\)\s*(\{?)\s*$/,
+    /^\s*(?:(?:public|private|protected|static|inline|virtual|constexpr)\s+)*(?:void|int|long(?:\s+long)?|double|float|bool|char|string|auto|ListNode\*?|TreeNode\*?|(?:std::)?(?:vector|unordered_map|map|unordered_set|set|pair|list|deque|stack|queue)\s*<(?:[^<>]|<[^>]*>)+>[*&]*)(?:\s+|(?<=[*>]))([a-zA-Z_]\w*)\s*\(([^)]*)\)\s*(?:const\s*)?(\{?)\s*$/,
   );
   if (fnMatch) {
     const name = fnMatch[1];
@@ -195,40 +490,48 @@ function transpileSingleStatement(
   line = line.replace(/\bswap\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)/g, '([$1, $2] = [$2, $1])');
   line = line.replace(/\breturn\s*\{([^}]*)\}\s*;/g, 'return [$1];');
 
-  // Vector 2D allocation: vector<vector<int>> grid(n, vector<int>(m, 0));
+  // Strip C++ static_cast / const_cast / reinterpret_cast and C-style primitive casts (e.g. (int)A.size())
+  line = line.replace(/\b(?:static_cast|const_cast|reinterpret_cast)\s*<[^>]+>\s*/g, '');
   line = line.replace(
-    /\bvector\s*<\s*vector\s*<[^>]+>\s*>\s*([a-zA-Z_]\w*)\s*\(([^,]+),\s*vector\s*<[^>]+>\s*\(([^,)]+)(?:,\s*([^)]+))?\)\s*\)\s*;/g,
+    /(?<![a-zA-Z0-9_])\((?:const\s+)?(?:unsigned\s+|signed\s+)?(?:long\s+long(?:\s+int)?|long|int|short|double|float|char|bool|size_t)\s*\)\s*(?=[a-zA-Z0-9_([\-+!~])/g,
+    '',
+  );
+
+  // Convert container helpers & limits before vector constructors / STL iterator rewriting
+  line = line.replace(/\.\s*size\s*\(\s*\)/g, '.length');
+  line = line.replace(/\.\s*push_back\s*\(/g, '.push(');
+  line = line.replace(/\.\s*pop_back\s*\(\s*\)/g, '.pop()');
+  line = line.replace(/\.\s*empty\s*\(\s*\)/g, '.length === 0');
+  line = line.replace(/\b(?:INT_MAX|LLONG_MAX)\b/g, 'Infinity');
+  line = line.replace(/\b(?:INT_MIN|LLONG_MIN)\b/g, '-Infinity');
+
+  // Handle single and multi-declarator vector lines (e.g. vector<int> front(n, 0), cur(n, 0);)
+  const rewrittenVec = rewriteVectorDeclarations(line, vectors1D, vectors2D);
+  if (rewrittenVec !== null) {
+    return { js: rewrittenVec };
+  }
+
+  // Vector fallback patterns (in case vector decl follows another statement on the same line)
+  line = line.replace(
+    /\b(?:(?:const|static)\s+)*vector\s*<\s*vector\s*<[^>]+>\s*>\s*([a-zA-Z_]\w*)\s*\(([^,]+),\s*vector\s*<[^>]+>\s*\(([^,)]+)(?:,\s*([^)]+))?\)\s*\)\s*;/g,
     'let $1 = Array.from({length: $2}, () => new Array($3).fill($4 !== undefined ? $4 : 0));',
   );
-  line = line.replace(/\bvector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*=\s*\{([^}]*)\}\s*;/g, 'let $1 = [$2];');
   line = line.replace(
-    /\bvector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*\(([^,]+),\s*([^)]+)\)\s*;/g,
+    /\b(?:(?:const|static)\s+)*vector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*=\s*\{([^}]*)\}\s*;/g,
+    'let $1 = [$2];',
+  );
+  line = line.replace(
+    /\b(?:(?:const|static)\s+)*vector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*\(([^,]+),\s*(.+)\)\s*;/g,
     'let $1 = new Array($2).fill($3);',
   );
-  // Single-argument vector constructor: vector<int> a(n);
   line = line.replace(
-    /\bvector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*\(([^,)]+)\)\s*;/g,
+    /\b(?:(?:const|static)\s+)*vector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*\(([^,)]+)\)\s*;/g,
     'let $1 = new Array($2).fill(0);',
   );
-  line = line.replace(/\bvector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*;/g, 'let $1 = [];');
+  line = line.replace(/\b(?:(?:const|static)\s+)*vector\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*;/g, 'let $1 = [];');
 
-  // C++ STL sort & reverse
-  line = line.replace(
-    /\bsort\s*\(\s*([a-zA-Z0-9_[\].]+)\s*\.\s*rbegin\s*\(\s*\)\s*,\s*\1\s*\.\s*rend\s*\(\s*\)\s*\)\s*;/g,
-    '$1.sort((x, y) => y - x);',
-  );
-  line = line.replace(
-    /\bsort\s*\(\s*([a-zA-Z0-9_[\].]+)\s*\.\s*begin\s*\(\s*\)\s*,\s*\1\s*\.\s*end\s*\(\s*\)\s*,\s*greater\s*<[^>]*>\s*\(\s*\)\s*\)\s*;/g,
-    '$1.sort((x, y) => y - x);',
-  );
-  line = line.replace(
-    /\bsort\s*\(\s*([a-zA-Z0-9_[\].]+)\s*\.\s*begin\s*\(\s*\)\s*,\s*\1\s*\.\s*end\s*\(\s*\)\s*\)\s*;/g,
-    '$1.sort((x, y) => x - y);',
-  );
-  line = line.replace(
-    /\breverse\s*\(\s*([a-zA-Z0-9_[\].]+)\s*\.\s*begin\s*\(\s*\)\s*,\s*\1\s*\.\s*end\s*\(\s*\)\s*\)\s*;/g,
-    '$1.reverse();',
-  );
+  // C++ STL sort, reverse, *min_element, *max_element, accumulate (method & free-function iterators)
+  line = rewriteStlAlgorithmCalls(line);
 
   // Pair support
   line = line.replace(/\bpair\s*<[^>]+>\s*([a-zA-Z_]\w*)\s*=\s*\{([^}]*)\}\s*;/g, 'let $1 = [$2];');
@@ -245,34 +548,42 @@ function transpileSingleStatement(
 
   // Fixed size arrays: int a[100]; int a[n];
   line = line.replace(
-    /\b(?:int|long(?:\s+long)?|double|float|char|bool)\s+([a-zA-Z_]\w*)\s*\[([^\]]+)\]\s*;/g,
+    /\b(?:(?:const|constexpr|static|unsigned|signed)\s+)*(?:int|long(?:\s+long)?|double|float|char|bool)\s+([a-zA-Z_]\w*)\s*\[([^\]]+)\]\s*;/g,
     'let $1 = new Array($2).fill(0);',
   );
 
   line = line.replace(
-    /\b(?:int|long(?:\s+long)?|double|float|char|string|bool)\s+([a-zA-Z_]\w*)\s*\[\]\s*=\s*\{([^}]*)\}\s*;/g,
+    /\b(?:(?:const|constexpr|static|unsigned|signed)\s+)*(?:int|long(?:\s+long)?|double|float|char|string|bool)\s+([a-zA-Z_]\w*)\s*\[\]\s*=\s*\{([^}]*)\}\s*;/g,
     'let $1 = [$2];',
   );
   line = line.replace(
-    /\b(?:int|long(?:\s+long)?|double|float|char|string|bool|auto|size_t|ListNode\*?|TreeNode\*?|[A-Za-z_]\w*\*)\s+([a-zA-Z_]\w*(?:\s*=[^,;]+)?(?:\s*,\s*[a-zA-Z_]\w*(?:\s*=[^,;]+)?)*)\s*;/g,
+    /\b(?:(?:const|constexpr|static|unsigned|signed)\s+)*(?:int|long(?:\s+long)?|double|float|char|string|bool|auto|size_t|ListNode\*?|TreeNode\*?|[A-Za-z_]\w*\*)\s+([a-zA-Z_]\w*(?:\s*=[^,;]+)?(?:\s*,\s*[a-zA-Z_]\w*(?:\s*=[^,;]+)?)*)\s*;/g,
     'let $1;',
   );
-  line = line.replace(/\bfor\s*\(\s*(?:int|long(?:\s+long)?|size_t|auto)\s+/g, 'for (let ');
+  line = line.replace(/\bfor\s*\(\s*(?:(?:const|unsigned|signed)\s+)*(?:int|long(?:\s+long)?|size_t|auto)\s+/g, 'for (let ');
   line = line.replace(
-    /\bfor\s*\(\s*(?:auto|int|long(?:\s+long)?|char|string|ListNode\*?|TreeNode\*?|[A-Za-z_]\w*\*?)\s+([a-zA-Z_]\w*)\s*:\s*([^)]+)\)/g,
+    /\bfor\s*\(\s*(?:const\s+)?(?:auto|int|long(?:\s+long)?|char|string|ListNode\*?|TreeNode\*?|[A-Za-z_]\w*\*?)\s*(?:[&*]\s*)?([a-zA-Z_]\w*)\s*:\s*([^)]+)\)/g,
     'for (let $1 of $2)',
   );
   line = line.replace(/=\s*\{([^}]+)\}\s*;/g, '= [$1];');
-  line = line.replace(/\.\s*size\s*\(\s*\)/g, '.length');
-  line = line.replace(/\.\s*push_back\s*\(/g, '.push(');
-  line = line.replace(/\.\s*pop_back\s*\(\s*\)/g, '.pop()');
-  line = line.replace(/\.\s*empty\s*\(\s*\)/g, '.length === 0');
   line = line.replace(/\b(?<!\.)min\s*\(\s*\{([^}]+)\}\s*\)/g, 'Math.min($1)');
   line = line.replace(/\b(?<!\.)max\s*\(\s*\{([^}]+)\}\s*\)/g, 'Math.max($1)');
   line = line.replace(/\b(?<!\.)max\s*\(/g, 'Math.max(');
   line = line.replace(/\b(?<!\.)min\s*\(/g, 'Math.min(');
   line = line.replace(/\b(?<!\.)abs\s*\(/g, 'Math.abs(');
   line = line.replace(/\b(nullptr|NULL)\b/g, 'null');
+
+  // Value-copy semantics for C++ vector assignments (e.g. `front = cur;` -> `front = [...cur];`)
+  const vecAssignMatch = line.match(/^(\s*)([a-zA-Z_]\w*)\s*=\s*([a-zA-Z_]\w*)\s*;$/);
+  if (vecAssignMatch) {
+    const [, indent, lhs, rhs] = vecAssignMatch;
+    if (vectors2D.has(lhs) && vectors2D.has(rhs)) {
+      return { js: `${indent}${lhs} = ${rhs}.map((__r) => [...__r]);` };
+    }
+    if (vectors1D.has(lhs) && vectors1D.has(rhs)) {
+      return { js: `${indent}${lhs} = [...${rhs}];` };
+    }
+  }
 
   return { js: line };
 }
@@ -284,6 +595,8 @@ export function transpileCppToJs(cppCode: string): TranspileResult {
   let isClassSolution = false;
   let inClass = false;
   let methodName: string | undefined;
+  const vectors1D = new Set<string>();
+  const vectors2D = new Set<string>();
 
   let currStart = 0;
   let acc = '';
@@ -303,10 +616,17 @@ export function transpileCppToJs(cppCode: string): TranspileResult {
     }
 
     if (!isLineIncomplete(acc) || i === lines.length - 1) {
-      const res = transpileSingleStatement(acc, inClass);
+      const res = transpileSingleStatement(acc, inClass, vectors1D, vectors2D);
       if (res.isClassSolution) isClassSolution = true;
       if (res.inClass !== undefined) inClass = res.inClass;
-      if (res.methodName && !methodName) methodName = res.methodName;
+      if (res.methodName) {
+        if (!methodName) methodName = res.methodName;
+        vectors1D.clear();
+        vectors2D.clear();
+      } else if (/^\s*function\s+/.test(res.js)) {
+        vectors1D.clear();
+        vectors2D.clear();
+      }
 
       if (currStart === i) {
         jsLines[i] = res.js;

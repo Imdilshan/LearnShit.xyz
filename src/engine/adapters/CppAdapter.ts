@@ -5,7 +5,10 @@ import type {
   ValidationResult,
 } from '../TraceTypes';
 import { transpileCppToJs } from '../transpilers/CppTranspiler';
-import { parseDriverArgs, effectiveStdin } from '../ModeDetector';
+import {
+  effectiveStdin,
+  prepareFunctionArgs,
+} from '../ModeDetector';
 import { parseOrPartial } from '../partialLang';
 
 function parseCinTokens(input: string): (number | string)[] {
@@ -88,8 +91,20 @@ export class CppAdapter implements LanguageAdapter {
     const cinInit = `var __cin_stream = [${tokens.map((t) => JSON.stringify(t)).join(', ')}];\nfunction __cin_next() { return __cin_stream.length > 0 ? __cin_stream.shift() : 0; }`;
 
     if (mode === 'function') {
-      const args = parseDriverArgs(request.input);
-      const mName = transpiled.methodName || 'twoSum';
+      const { sig, args, validationError } = prepareFunctionArgs(request.code, request.input, 'cpp');
+      if (validationError) {
+        return {
+          steps: [],
+          language: 'cpp',
+          mode,
+          truncated: false,
+          totalSteps: 0,
+          stdout: '',
+          stderr: validationError,
+          error: validationError,
+        };
+      }
+      const mName = transpiled.methodName || sig.fnName || 'twoSum';
       if (mName === 'twoSum' && args.length === 1 && Array.isArray(args[0])) {
         const arr = args[0] as number[];
         const defaultTarget = arr.length >= 2 && typeof arr[0] === 'number' && typeof arr[1] === 'number'

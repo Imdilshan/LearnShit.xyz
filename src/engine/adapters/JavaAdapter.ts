@@ -5,7 +5,10 @@ import type {
   ValidationResult,
 } from '../TraceTypes';
 import { transpileJavaToJs } from '../transpilers/JavaTranspiler';
-import { parseDriverArgs, effectiveStdin } from '../ModeDetector';
+import {
+  effectiveStdin,
+  prepareFunctionArgs,
+} from '../ModeDetector';
 import { parseOrPartial } from '../partialLang';
 
 export class JavaAdapter implements LanguageAdapter {
@@ -58,7 +61,19 @@ export class JavaAdapter implements LanguageAdapter {
     let runnableJs = transpiled.code;
     const userLineCount = request.code.split('\n').length;
     if (mode === 'function') {
-      const args = parseDriverArgs(request.input);
+      const { args, validationError } = prepareFunctionArgs(request.code, request.input, 'java');
+      if (validationError) {
+        return {
+          steps: [],
+          language: 'java',
+          mode,
+          truncated: false,
+          totalSteps: 0,
+          stdout: '',
+          stderr: validationError,
+          error: validationError,
+        };
+      }
       const argsRepr = args.map((a) => JSON.stringify(a)).join(', ');
       if (transpiled.isClassSolution) {
         const mName = transpiled.methodName || 'twoSum';
