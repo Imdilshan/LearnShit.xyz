@@ -162,7 +162,7 @@ export const AboutPage: React.FC = () => {
                 marginBottom: 16,
               }}
             >
-              LearnShit is maintained by Mradul ({AUTHOR_NAME_PLACEHOLDER}) and Md Dilshan, alongside contributors from the global open-source
+              LearnShit is maintained by Mradul and Md Dilshan, alongside contributors from the global open-source
               community. The codebase is fully open source under the MIT License on GitHub.
             </p>
             <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
